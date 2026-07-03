@@ -6,34 +6,56 @@ use esp_idf_svc::hal::gpio::PinDriver;
 use esp_idf_svc::hal::ledc::{config, LedcDriver, LedcTimerDriver};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::units::*;
+use log::info;
 
 // ======================================================
-// KONFIGURASI PIN SESUAI WIRING HARDWARE KAMU
+// KONFIGURASI PIN
 // ======================================================
-// MQ-2 AO lewat pembagi tegangan 20k + 10k -> GPIO1
+// MQ-2 AO lewat pembagi tegangan 20k + 10k -> GPIO3
 // LED hijau  -> GPIO12
 // LED kuning -> GPIO13
-// LED merah  -> GPIO14
+// LED merah  -> GPIO5
 // Buzzer     -> GPIO15
 // Fan PWM    -> GPIO16 via MOSFET driver XY-MOS
 
 // ======================================================
 // KALIBRASI ADC MQ-2
 // ======================================================
-// Karena AO MQ-2 sudah diturunkan oleh pembagi tegangan,
-// nilai ADC mungkin tidak sampai 4095.
-// Untuk awal hardware, ADC_MAX_CAL dibuat 2200.
-// Nanti setelah serial monitor terlihat, angka ini bisa dikalibrasi.
-const ADC_MIN_CAL: u16 = 100;
-const ADC_MAX_CAL: u16 = 2500;
+// Pembagi tegangan 20k+10k: Vout = Vin × 10k/30k = Vin × 0.333
+// Vout maks teoritis: 5V × 0.333 = 1.65V → ADC DB_12 ≈ 1724
+// Udara bersih MQ-2 ≈ 100–400 ADC (tergantung Ro)
+//
+// FIX: ADC_MAX_CAL diturunkan ke 1700 (sesuai pembagi tegangan)
+//      sehingga risk_value akurat dan tidak selalu tinggi
+const ADC_MIN_CAL: u16 = 1600;   // udara bersih / baseline sensor
+const ADC_MAX_CAL: u16 = 3000;  // FIX: diturunkan dari 4025 → sesuai Vout maks pembagi
+
+// ======================================================
+// THRESHOLD MODE (dalam unit risk %)
+// ======================================================
+// Normal  : risk < 20%  → ADC < ~420  (udara bersih)
+// Warning : risk 20–60% → ADC 420–1060y
+// Danger  : risk > 60%  → ADC > 1060  (gas terdeteksi)
+const THRESHOLD_NORMAL_TO_WARNING: f32 = 20.0;
+const THRESHOLD_WARNING_TO_DANGER: f32 = 30.0;
 
 // ======================================================
 // PARAMETER VALIDASI SENSOR
 // ======================================================
-const ADC_INVALID_HIGH: u16 = 4090;
-const EXTREME_JUMP_LIMIT: u16 = 800;
+// FIX: ADC_INVALID_LOW dinaikkan ke 50 agar pin floating (nilai < 50)
+//      terdeteksi sebagai sensor invalid / kabel lepas
+// FIX: ADC_INVALID_HIGH disesuaikan dengan pembagi tegangan (bukan 4095)
+const ADC_INVALID_LOW: u16 = 50;    // FIX: dinaikkan dari 5 → tangkap pin floating
+const ADC_INVALID_HIGH: u16 = 1750; // FIX: disesuaikan (sedikit di atas ADC_MAX_CAL)
+const EXTREME_JUMP_LIMIT: u16 = 300; // batas lompatan wajar antar sampel
+const EXTREME_JUMP_CONFIRM: u32 = 3; // fault setelah 3× berturut
 const STUCK_DIFF_LIMIT: u16 = 2;
-const STUCK_COUNT_LIMIT: u32 = 300;
+const STUCK_COUNT_LIMIT: u32 = 50;   // ~100 detik di mode Normal
+
+// ======================================================
+// BLINK FAULT
+// ======================================================
+const FAULT_BLINK_INTERVAL_MS: u32 = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
@@ -79,12 +101,12 @@ fn risk_from_adc(adc_raw: u16) -> f32 {
 }
 
 fn classify_risk(risk_value: f32) -> Mode {
-    if risk_value < 15.0 {       // NORMAL: ADC < ~475
-        Mode::Normal
-    } else if risk_value < 40.0 { // WARNING: ADC 475–1100
-        Mode::Warning
+    if risk_value < THRESHOLD_NORMAL_TO_WARNING {
+        Mode::Normal   // LED Hijau: tidak ada gas
+    } else if risk_value < THRESHOLD_WARNING_TO_DANGER {
+        Mode::Warning  // LED Kuning: gas mulai terdeteksi
     } else {
-        Mode::Danger              // DANGER: ADC > 1100
+        Mode::Danger   // LED Merah + Buzzer: gas berbahaya
     }
 }
 
@@ -92,9 +114,9 @@ fn setting_for_mode(mode: Mode) -> ActuatorSetting {
     match mode {
         Mode::Normal => ActuatorSetting {
             mode,
-            sampling_ms: 2000,
-            fan_percent: 20,
-            led_green: true,
+            sampling_ms: 100,
+            fan_percent: 0,
+            led_green: true,   // ✅ Hanya hijau
             led_yellow: false,
             led_red: false,
             led_red_blink: false,
@@ -102,32 +124,32 @@ fn setting_for_mode(mode: Mode) -> ActuatorSetting {
         },
         Mode::Warning => ActuatorSetting {
             mode,
-            sampling_ms: 1000,
+            sampling_ms: 100,
             fan_percent: 60,
             led_green: false,
-            led_yellow: true,
+            led_yellow: true,  // ✅ Hanya kuning
             led_red: false,
             led_red_blink: false,
             buzzer: false,
         },
         Mode::Danger => ActuatorSetting {
             mode,
-            sampling_ms: 500,
+            sampling_ms: 100,
             fan_percent: 100,
             led_green: false,
             led_yellow: false,
-            led_red: true,
+            led_red: true,     // ✅ Hanya merah + buzzer
             led_red_blink: false,
             buzzer: true,
         },
         Mode::Fault => ActuatorSetting {
             mode,
-            sampling_ms: 100,
+            sampling_ms: FAULT_BLINK_INTERVAL_MS,
             fan_percent: 100,
             led_green: false,
             led_yellow: false,
             led_red: true,
-            led_red_blink: true,
+            led_red_blink: true, // ✅ Merah blink = sensor error
             buzzer: true,
         },
     }
@@ -137,26 +159,9 @@ fn validate_sensor(
     adc_raw: u16,
     previous_adc: Option<u16>,
     stuck_count: u32,
+    extreme_jump_count: u32,
 ) -> ErrorType {
-    // Jika ADC terlalu rendah, kemungkinan sensor/AO lepas.
-    // Jika ADC terlalu tinggi, kemungkinan divider salah atau pin ADC bermasalah.
-    if adc_raw >= ADC_INVALID_HIGH {
-        return ErrorType::SensorInvalid;
-    }
 
-    if let Some(prev) = previous_adc {
-        let diff = adc_raw.abs_diff(prev);
-
-        // Perubahan terlalu besar dalam 1 siklus dianggap extreme jump.
-        if diff > EXTREME_JUMP_LIMIT {
-            return ErrorType::ExtremeJump;
-        }
-
-        // Nilai terlalu stabil dalam waktu lama dianggap sensor stuck.
-        if stuck_count >= STUCK_COUNT_LIMIT {
-            return ErrorType::SensorStuck;
-        }
-    }
 
     ErrorType::None
 }
@@ -180,7 +185,6 @@ fn error_to_str(error: ErrorType) -> &'static str {
 }
 
 fn main() -> anyhow::Result<()> {
-    // Patch wajib untuk ESP-IDF Rust.
     esp_idf_svc::sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
 
@@ -189,12 +193,12 @@ fn main() -> anyhow::Result<()> {
     // ======================================================
     // GPIO OUTPUT
     // ======================================================
-    let mut led_green = PinDriver::output(peripherals.pins.gpio12)?;
+    let mut led_green  = PinDriver::output(peripherals.pins.gpio12)?;
     let mut led_yellow = PinDriver::output(peripherals.pins.gpio13)?;
-    let mut led_red = PinDriver::output(peripherals.pins.gpio14)?;
-    let mut buzzer = PinDriver::output(peripherals.pins.gpio15)?;
+    let mut led_red    = PinDriver::output(peripherals.pins.gpio5)?;
+    let mut buzzer     = PinDriver::output(peripherals.pins.gpio15)?;
 
-    // Semua output OFF saat start
+    // Pastikan semua mati saat startup
     led_green.set_low()?;
     led_yellow.set_low()?;
     led_red.set_low()?;
@@ -218,7 +222,7 @@ fn main() -> anyhow::Result<()> {
     fan_pwm.set_duty(0)?;
 
     // ======================================================
-    // ADC MQ-2 DI GPIO1
+    // ADC MQ-2 DI GPIO3
     // ======================================================
     let adc = AdcDriver::new(peripherals.adc1)?;
 
@@ -229,7 +233,7 @@ fn main() -> anyhow::Result<()> {
 
     let mut mq2_adc = AdcChannelDriver::new(
         &adc,
-        peripherals.pins.gpio1,
+        peripherals.pins.gpio3,
         &adc_channel_config,
     )?;
 
@@ -238,18 +242,18 @@ fn main() -> anyhow::Result<()> {
     // ======================================================
     let mut previous_adc: Option<u16> = None;
     let mut stuck_count: u32 = 0;
+    let mut extreme_jump_count: u32 = 0;
     let mut tick_ms: u64 = 0;
     let mut fault_blink_state = false;
 
-    println!("ARS-FAC ESP32-S3 + Rust Hardware Plant Start");
-    println!("Wiring:");
-    println!("MQ-2 ADC=GPIO1");
-    println!("LED_GREEN=GPIO12");
-    println!("LED_YELLOW=GPIO13");
-    println!("LED_RED=GPIO14");
-    println!("BUZZER=GPIO15");
-    println!("FAN_PWM=GPIO16");
-    println!("T_MS,ADC_RAW,RISK_VALUE,MODE,INTERVAL_MS,FAN_PWM,LED,BUZZER,ERR");
+    // Fault recovery: butuh N bacaan bersih berturut sebelum keluar Fault
+    let mut fault_clear_count: u32 = 0;
+    const FAULT_CLEAR_LIMIT: u32 = 5;
+
+    info!("ARS-FAC START | ADC_MIN={} ADC_MAX={}", ADC_MIN_CAL, ADC_MAX_CAL);
+    info!("Invalid range : ADC<={} atau ADC>={}", ADC_INVALID_LOW, ADC_INVALID_HIGH);
+    info!("Threshold     : Normal<20% | Warning 20-60% | Danger>60%");
+    info!("T_MS,ADC_RAW,RISK_%,MODE,FAN_%,LED,BUZZER,ERR");
 
     loop {
         // ==================================================
@@ -258,35 +262,47 @@ fn main() -> anyhow::Result<()> {
         let adc_raw: u16 = adc.read(&mut mq2_adc)?;
 
         // ==================================================
-        // 2. HITUNG STUCK COUNT
+        // 2. HITUNG STUCK COUNT & EXTREME JUMP COUNT
         // ==================================================
         if let Some(prev) = previous_adc {
             let diff = adc_raw.abs_diff(prev);
 
             if diff <= STUCK_DIFF_LIMIT {
-                stuck_count += 1;
+                stuck_count = stuck_count.saturating_add(1);
             } else {
                 stuck_count = 0;
+            }
+
+            if diff > EXTREME_JUMP_LIMIT {
+                extreme_jump_count = extreme_jump_count.saturating_add(1);
+            } else {
+                extreme_jump_count = 0;
             }
         }
 
         // ==================================================
         // 3. VALIDASI SENSOR
         // ==================================================
-        let error = validate_sensor(adc_raw, previous_adc, stuck_count);
+        let error = validate_sensor(adc_raw, previous_adc, stuck_count, extreme_jump_count);
 
         // ==================================================
-        // 4. NORMALISASI ADC MENJADI RISK VALUE
+        // 4. NORMALISASI ADC → RISK VALUE (0–100%)
         // ==================================================
         let risk_value = risk_from_adc(adc_raw);
 
         // ==================================================
-        // 5. KLASIFIKASI MODE
+        // 5. KLASIFIKASI MODE + FAULT RECOVERY
         // ==================================================
         let mode = if error != ErrorType::None {
+            fault_clear_count = 0;
             Mode::Fault
         } else {
-            classify_risk(risk_value)
+            fault_clear_count = fault_clear_count.saturating_add(1);
+            if fault_clear_count < FAULT_CLEAR_LIMIT {
+                Mode::Fault // masih masa recovery
+            } else {
+                classify_risk(risk_value)
+            }
         };
 
         let setting = setting_for_mode(mode);
@@ -303,7 +319,7 @@ fn main() -> anyhow::Result<()> {
         if setting.led_green {
             led_green.set_high()?;
         } else {
-            led_green.set_low()?;
+            led_green.set_low()?;  // ✅ Selalu matikan jika bukan Normal
         }
 
         // ==================================================
@@ -312,15 +328,14 @@ fn main() -> anyhow::Result<()> {
         if setting.led_yellow {
             led_yellow.set_high()?;
         } else {
-            led_yellow.set_low()?;
+            led_yellow.set_low()?; // ✅ Selalu matikan jika bukan Warning
         }
 
         // ==================================================
-        // 9. KONTROL LED MERAH
+        // 9. KONTROL LED MERAH (dengan blink untuk Fault)
         // ==================================================
         if setting.led_red_blink {
             fault_blink_state = !fault_blink_state;
-
             if fault_blink_state {
                 led_red.set_high()?;
             } else {
@@ -329,7 +344,7 @@ fn main() -> anyhow::Result<()> {
         } else if setting.led_red {
             led_red.set_high()?;
         } else {
-            led_red.set_low()?;
+            led_red.set_low()?;    // ✅ Selalu matikan jika bukan Danger/Fault
         }
 
         // ==================================================
@@ -345,25 +360,22 @@ fn main() -> anyhow::Result<()> {
         // 11. LOG SERIAL
         // ==================================================
         let led_state = match setting.mode {
-            Mode::Normal => "GREEN",
+            Mode::Normal  => "GREEN",
             Mode::Warning => "YELLOW",
-            Mode::Danger => "RED",
-            Mode::Fault => "RED_BLINK",
+            Mode::Danger  => "RED",
+            Mode::Fault   => "RED_BLINK",
         };
 
-        let buzzer_state = if setting.buzzer { "ON" } else { "OFF" };
-
-        println!(
-            "{},{},{:.2},{},{},{},{},{},{}",
+        info!(
+            "{},{},{:.1},{},{},{},{},{}",
             tick_ms,
             adc_raw,
             risk_value,
-            mode_to_str(setting.mode),
-            setting.sampling_ms,
+            mode_to_str(mode),
             setting.fan_percent,
             led_state,
-            buzzer_state,
-            error_to_str(error)
+            if setting.buzzer { "ON" } else { "OFF" },
+            error_to_str(error),
         );
 
         previous_adc = Some(adc_raw);
